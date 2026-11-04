@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -377,14 +378,16 @@ class TestSecretResolutionPrecedence(unittest.TestCase):
                 return "sops-github-token"
             return None
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_extract_sops), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
-                creds = SecretProvider.resolve()
-                self.assertEqual(creds.gitea_token, "sops-gitea-token")
-                self.assertEqual(creds.github_token, "sops-github-token")
-                self.assertEqual(creds.gitea_user, "kiskaadee")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_extract_sops),
+            patch.object(SecretProvider, "_extract_gt_token", return_value=None),
+        ):
+            creds = SecretProvider.resolve()
+            self.assertEqual(creds.gitea_token, "sops-gitea-token")
+            self.assertEqual(creds.github_token, "sops-github-token")
+            self.assertEqual(creds.gitea_user, "kiskaadee")
 
     def test_resolve_from_gt_host_fallback(self) -> None:
         def fake_extract_sops(key_path: list[str], secrets_file: Path) -> str | None:
@@ -392,21 +395,25 @@ class TestSecretResolutionPrecedence(unittest.TestCase):
                 return "sops-github-token"
             return None
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_extract_sops), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value="gt-cli-token"):
-                creds = SecretProvider.resolve()
-                self.assertEqual(creds.gitea_token, "gt-cli-token")
-                self.assertEqual(creds.github_token, "sops-github-token")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_extract_sops),
+            patch.object(SecretProvider, "_extract_gt_token", return_value="gt-cli-token"),
+        ):
+            creds = SecretProvider.resolve()
+            self.assertEqual(creds.gitea_token, "gt-cli-token")
+            self.assertEqual(creds.github_token, "sops-github-token")
 
     def test_missing_credentials_exits_cleanly(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value=None), \
-                 self.assertRaises(SystemExit):
-                SecretProvider.resolve()
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", return_value=None),
+            patch.object(SecretProvider, "_extract_gt_token", return_value=None),
+            self.assertRaises(SystemExit),
+        ):
+            SecretProvider.resolve()
 
 
 class TestPersonaIsolation(unittest.TestCase):
@@ -431,18 +438,20 @@ class TestPersonaIsolation(unittest.TestCase):
                     return "anne-github-token"
             return None
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.home", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops),
+            patch.object(SecretProvider, "_extract_gt_token", return_value=None),
+        ):
             cfg_dir = Path(tmpdir) / "Config"
             cfg_dir.mkdir()
             (cfg_dir / "secrets.anneux.yaml").write_text("dummy")
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
-                creds = SecretProvider.resolve(as_persona="anneux")
-                self.assertEqual(creds.gitea_user, "anneux")
-                self.assertEqual(creds.gitea_token, "anne-gitea-token")
-                self.assertEqual(creds.github_user, "anneux")
-                self.assertEqual(creds.github_token, "anne-github-token")
+            creds = SecretProvider.resolve(as_persona="anneux")
+            self.assertEqual(creds.gitea_user, "anneux")
+            self.assertEqual(creds.gitea_token, "anne-gitea-token")
+            self.assertEqual(creds.github_user, "anneux")
+            self.assertEqual(creds.github_token, "anne-github-token")
 
     def test_persona_missing_fails_and_never_falls_through_to_default_sops(self) -> None:
         def fake_sops(key_path: list[str], secrets_file: Path) -> str | None:
@@ -454,57 +463,63 @@ class TestPersonaIsolation(unittest.TestCase):
                     return "default-root-gh-token"
             return None
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value="default-gt-token"), \
-                 self.assertRaises(SystemExit):
-                SecretProvider.resolve(as_persona="unknown-agent")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.home", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops),
+            patch.object(SecretProvider, "_extract_gt_token", return_value="default-gt-token"),
+            self.assertRaises(SystemExit),
+        ):
+            SecretProvider.resolve(as_persona="unknown-agent")
 
     def test_persona_missing_github_token_does_not_leak_default_gh_token(self) -> None:
         def fake_sops(key_path: list[str], secrets_file: Path) -> str | None:
-            if "anne" in str(secrets_file):
-                if key_path in (["gitea", "token"], ["gitea", "api_token"]):
-                    return "anne-gitea-token"
-            if "secrets.yaml" in str(secrets_file):
-                if key_path == ["system", "gh_repo_token"]:
-                    return "default-root-gh-token"
+            if "anne" in str(secrets_file) and key_path in (["gitea", "token"], ["gitea", "api_token"]):
+                return "anne-gitea-token"
+            if "secrets.yaml" in str(secrets_file) and key_path == ["system", "gh_repo_token"]:
+                return "default-root-gh-token"
             return None
 
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_dir = Path(tmpdir) / "Config"
             cfg_dir.mkdir()
             (cfg_dir / "secrets.anneux.yaml").write_text("dummy")
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value=None), \
-                 self.assertRaises(SystemExit):
+            with (
+                patch("pathlib.Path.home", return_value=Path(tmpdir)),
+                patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops),
+                patch.object(SecretProvider, "_extract_gt_token", return_value=None),
+                self.assertRaises(SystemExit),
+            ):
                 SecretProvider.resolve(as_persona="anneux")
 
     def test_persona_does_not_use_conflicting_gitea_user_env(self) -> None:
         os.environ["GITEA_USER"] = "kiskaadee"
         os.environ["GITEA_TOKEN"] = "token-for-kiskaadee"
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value=None), \
-                 self.assertRaises(SystemExit):
-                SecretProvider.resolve(as_persona="anneux")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.home", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", return_value=None),
+            patch.object(SecretProvider, "_extract_gt_token", return_value=None),
+            self.assertRaises(SystemExit),
+        ):
+            SecretProvider.resolve(as_persona="anneux")
 
     def test_persona_resolves_from_persona_env_token(self) -> None:
         os.environ["GITEA_TOKEN_ANNEUX"] = "anne-env-token"
         os.environ["GITHUB_TOKEN_ANNEUX"] = "anne-gh-env-token"
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
-                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
-                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
-                creds = SecretProvider.resolve(as_persona="anneux")
-                self.assertEqual(creds.gitea_token, "anne-env-token")
-                self.assertEqual(creds.github_token, "anne-gh-env-token")
-                self.assertEqual(creds.gitea_user, "anneux")
-                self.assertEqual(creds.github_user, "anneux")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.home", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", return_value=None),
+            patch.object(SecretProvider, "_extract_gt_token", return_value=None),
+        ):
+            creds = SecretProvider.resolve(as_persona="anneux")
+            self.assertEqual(creds.gitea_token, "anne-env-token")
+            self.assertEqual(creds.github_token, "anne-gh-env-token")
+            self.assertEqual(creds.gitea_user, "anneux")
+            self.assertEqual(creds.github_user, "anneux")
 
 
 class TestTokenRedaction(unittest.TestCase):
@@ -529,7 +544,7 @@ class TestTokenRedaction(unittest.TestCase):
             url="https://gitea.local/api/v1/user",
             code=401,
             msg="Unauthorized with secret-gitea-token-999",
-            hdrs={},
+            hdrs=Message(),
             fp=io.BytesIO(error_body),
         )
         with patch("urllib.request.urlopen", side_effect=mock_http_error), \
@@ -546,7 +561,7 @@ class TestTokenRedaction(unittest.TestCase):
             url="https://api.github.com/user/repos",
             code=401,
             msg="Unauthorized for secret-github-token-888",
-            hdrs={},
+            hdrs=Message(),
             fp=io.BytesIO(error_body),
         )
         with patch("urllib.request.urlopen", side_effect=mock_http_error), \
@@ -563,7 +578,7 @@ class TestTokenRedaction(unittest.TestCase):
             url="https://gitea.local/api/v1/repos/kiskaadee/myrepo/push_mirrors",
             code=400,
             msg="Mirror failed",
-            hdrs={},
+            hdrs=Message(),
             fp=io.BytesIO(error_body),
         )
         with patch("urllib.request.urlopen", side_effect=mock_http_error), \

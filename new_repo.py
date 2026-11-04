@@ -186,9 +186,10 @@ class SecretProvider:
             # If GITEA_USER is set and does not match the persona, direct GITEA_TOKEN
             # belongs to a different forge user and must not be used.
             persona_env_token = get_val(f"GITEA_TOKEN_{persona_upper}")
-            if not persona_env_token:
-                if env_gitea_user is None or env_gitea_user.lower() == persona_norm.lower():
-                    persona_env_token = get_val("GITEA_TOKEN")
+            if not persona_env_token and (
+                env_gitea_user is None or env_gitea_user.lower() == persona_norm.lower()
+            ):
+                persona_env_token = get_val("GITEA_TOKEN")
 
             persona_gh_token = get_val(f"GITHUB_TOKEN_{persona_upper}") or get_val("GITHUB_TOKEN")
 
@@ -443,7 +444,7 @@ class GiteaClient:
         try:
             res = self._request("GET", "/api/v1/user")
             return res.get("username") or res.get("login") or ""
-        except Exception:
+        except (RuntimeError, urllib.error.URLError, urllib.error.HTTPError, OSError):
             return ""
 
     def org_exists(self, org: str) -> bool:
