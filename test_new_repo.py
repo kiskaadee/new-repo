@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import io
+import os
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +21,7 @@ from new_repo import (
     parse_args,
     parse_github_target,
     reconfigure_local_remotes,
+    redact_sensitive,
     resolve_name_and_org,
 )
 
@@ -294,73 +298,300 @@ class TestDotenvLoader(unittest.TestCase):
             self.assertEqual(loaded.get("GITEA_USER"), "custom-user")
 
 
-class TestTeaLoginParserAndPersonaResolution(unittest.TestCase):
-    """Test YAML block parsing of tea logins and persona identity resolution."""
-
-    def setUp(self) -> None:
-        self.sample_tea_yaml = (
-            "logins:\n"
-            "- name: kiskaadee\n"
-            "  url: https://gitea.roadtotech.me\n"
-            "  token: token-kiskaadee-123\n"
-            "  default: true\n"
-            "  user: kiskaadee\n"
-            "- name: anneux\n"
-            "  url: https://gitea.roadtotech.me\n"
-            "  token: token-anneux-456\n"
-            "  default: false\n"
-            "  ssh_key: /path/to/anne_key\n"
-            "  user: anneux\n"
-            "preferences:\n"
-            "  editor: false\n"
-        )
-
-    def test_parse_tea_logins(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cfg_path = Path(tmpdir) / "config.yml"
-            cfg_path.write_text(self.sample_tea_yaml)
-            logins = SecretProvider._parse_tea_logins(cfg_path)
-            self.assertEqual(len(logins), 2)
-            self.assertEqual(logins[0]["name"], "kiskaadee")
-            self.assertTrue(logins[0]["default"])
-            self.assertEqual(logins[1]["name"], "anneux")
-            self.assertFalse(logins[1]["default"])
-            self.assertEqual(logins[1]["ssh_key"], "/path/to/anne_key")
-
-    def test_extract_tea_login_default(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tea_dir = Path(tmpdir) / ".config" / "tea"
-            tea_dir.mkdir(parents=True)
-            (tea_dir / "config.yml").write_text(self.sample_tea_yaml)
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)):
-                token, url, user, ssh_key = SecretProvider._extract_tea_login(target_persona=None)
-                self.assertEqual(user, "kiskaadee")
-                self.assertEqual(token, "token-kiskaadee-123")
-                self.assertIsNone(ssh_key)
-
-    def test_extract_tea_login_by_persona(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tea_dir = Path(tmpdir) / ".config" / "tea"
-            tea_dir.mkdir(parents=True)
-            (tea_dir / "config.yml").write_text(self.sample_tea_yaml)
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)):
-                token, url, user, ssh_key = SecretProvider._extract_tea_login(target_persona="anneux")
-                self.assertEqual(user, "anneux")
-                self.assertEqual(token, "token-anneux-456")
-                self.assertEqual(ssh_key, "/path/to/anne_key")
-
-    def test_extract_tea_login_missing_persona_exits(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tea_dir = Path(tmpdir) / ".config" / "tea"
-            tea_dir.mkdir(parents=True)
-            (tea_dir / "config.yml").write_text(self.sample_tea_yaml)
-            with patch("pathlib.Path.home", return_value=Path(tmpdir)), self.assertRaises(SystemExit):
-                SecretProvider._extract_tea_login(target_persona="unknown-agent")
+class TestGiteaClientUser(unittest.TestCase):
+    """Test GiteaClient user inspection methods."""
 
     def test_gitea_client_get_authenticated_user(self) -> None:
         client = GiteaClient("https://gitea.local", "kiskaadee", "secret-token")
         with patch.object(client, "_request", return_value={"username": "kiskaadee"}):
             self.assertEqual(client.get_authenticated_user(), "kiskaadee")
+
+
+class TestSecretResolutionPrecedence(unittest.TestCase):
+    """Test deterministic precedence hierarchy for credential discovery."""
+
+    def setUp(self) -> None:
+        self.orig_env = os.environ.copy()
+        for k in list(os.environ.keys()):
+            if k.startswith(("GITEA_", "GITHUB_", "NEW_REPO_", "TEA_", "SECRETS_FILE", "HOMELAB_")):
+                del os.environ[k]
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+
+    def test_resolve_from_direct_env_vars(self) -> None:
+        os.environ["GITEA_URL"] = "https://gitea.custom.io"
+        os.environ["GITEA_USER"] = "alice"
+        os.environ["GITEA_TOKEN"] = "token-alice-env"
+        os.environ["GITHUB_USER"] = "alice-gh"
+        os.environ["GITHUB_TOKEN"] = "token-alice-gh-env"
+
+        creds = SecretProvider.resolve()
+        self.assertEqual(creds.gitea_url, "https://gitea.custom.io")
+        self.assertEqual(creds.gitea_user, "alice")
+        self.assertEqual(creds.gitea_token, "token-alice-env")
+        self.assertEqual(creds.github_user, "alice-gh")
+        self.assertEqual(creds.github_token, "token-alice-gh-env")
+
+    def test_resolve_from_local_dotenv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dotenv_file = Path(tmpdir) / ".env"
+            dotenv_file.write_text(
+                "GITEA_URL=https://gitea.dotenv.io\n"
+                "GITEA_USER=dotenv-user\n"
+                "GITEA_TOKEN=token-dotenv-123\n"
+                "GITHUB_USER=dotenv-gh-user\n"
+                "GITHUB_TOKEN=token-gh-dotenv-456\n"
+            )
+            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
+                creds = SecretProvider.resolve()
+                self.assertEqual(creds.gitea_url, "https://gitea.dotenv.io")
+                self.assertEqual(creds.gitea_user, "dotenv-user")
+                self.assertEqual(creds.gitea_token, "token-dotenv-123")
+                self.assertEqual(creds.github_user, "dotenv-gh-user")
+                self.assertEqual(creds.github_token, "token-gh-dotenv-456")
+
+    def test_direct_env_overrides_dotenv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dotenv_file = Path(tmpdir) / ".env"
+            dotenv_file.write_text(
+                "GITEA_TOKEN=dotenv-token\n"
+                "GITHUB_TOKEN=dotenv-gh-token\n"
+            )
+            os.environ["GITEA_TOKEN"] = "env-token-override"
+            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
+                creds = SecretProvider.resolve()
+                self.assertEqual(creds.gitea_token, "env-token-override")
+                self.assertEqual(creds.github_token, "dotenv-gh-token")
+
+    def test_resolve_from_default_sops(self) -> None:
+        def fake_extract_sops(key_path: list[str], secrets_file: Path) -> str | None:
+            if key_path == ["gitea", "token"] or key_path == ["gitea", "api_token"]:
+                return "sops-gitea-token"
+            if key_path == ["system", "gh_repo_token"]:
+                return "sops-github-token"
+            return None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_extract_sops), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
+                creds = SecretProvider.resolve()
+                self.assertEqual(creds.gitea_token, "sops-gitea-token")
+                self.assertEqual(creds.github_token, "sops-github-token")
+                self.assertEqual(creds.gitea_user, "kiskaadee")
+
+    def test_resolve_from_gt_host_fallback(self) -> None:
+        def fake_extract_sops(key_path: list[str], secrets_file: Path) -> str | None:
+            if key_path == ["system", "gh_repo_token"]:
+                return "sops-github-token"
+            return None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_extract_sops), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value="gt-cli-token"):
+                creds = SecretProvider.resolve()
+                self.assertEqual(creds.gitea_token, "gt-cli-token")
+                self.assertEqual(creds.github_token, "sops-github-token")
+
+    def test_missing_credentials_exits_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("pathlib.Path.cwd", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None), \
+                 self.assertRaises(SystemExit):
+                SecretProvider.resolve()
+
+
+class TestPersonaIsolation(unittest.TestCase):
+    """Test strict persona isolation and non-fallback guarantees."""
+
+    def setUp(self) -> None:
+        self.orig_env = os.environ.copy()
+        for k in list(os.environ.keys()):
+            if k.startswith(("GITEA_", "GITHUB_", "NEW_REPO_", "TEA_", "SECRETS_FILE", "HOMELAB_")):
+                del os.environ[k]
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+
+    def test_persona_resolves_from_persona_sops(self) -> None:
+        def fake_sops(key_path: list[str], secrets_file: Path) -> str | None:
+            if "anne" in str(secrets_file):
+                if key_path in (["gitea", "token"], ["gitea", "api_token"]):
+                    return "anne-gitea-token"
+                if key_path in (["github", "token"], ["github", "api_token"]):
+                    return "anne-github-token"
+            return None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir) / "Config"
+            cfg_dir.mkdir()
+            (cfg_dir / "secrets.anneux.yaml").write_text("dummy")
+            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
+                creds = SecretProvider.resolve(as_persona="anneux")
+                self.assertEqual(creds.gitea_user, "anneux")
+                self.assertEqual(creds.gitea_token, "anne-gitea-token")
+                self.assertEqual(creds.github_user, "anneux")
+                self.assertEqual(creds.github_token, "anne-github-token")
+
+    def test_persona_missing_fails_and_never_falls_through_to_default_sops(self) -> None:
+        def fake_sops(key_path: list[str], secrets_file: Path) -> str | None:
+            # Default secrets file has default user's tokens
+            if "secrets.yaml" in str(secrets_file) and not any(p in str(secrets_file) for p in ("anne", "unknown")):
+                if key_path in (["gitea", "token"], ["gitea", "api_token"]):
+                    return "default-root-gitea-token"
+                if key_path == ["system", "gh_repo_token"]:
+                    return "default-root-gh-token"
+            return None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value="default-gt-token"), \
+                 self.assertRaises(SystemExit):
+                SecretProvider.resolve(as_persona="unknown-agent")
+
+    def test_persona_missing_github_token_does_not_leak_default_gh_token(self) -> None:
+        def fake_sops(key_path: list[str], secrets_file: Path) -> str | None:
+            if "anne" in str(secrets_file):
+                if key_path in (["gitea", "token"], ["gitea", "api_token"]):
+                    return "anne-gitea-token"
+            if "secrets.yaml" in str(secrets_file):
+                if key_path == ["system", "gh_repo_token"]:
+                    return "default-root-gh-token"
+            return None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir) / "Config"
+            cfg_dir.mkdir()
+            (cfg_dir / "secrets.anneux.yaml").write_text("dummy")
+            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", side_effect=fake_sops), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None), \
+                 self.assertRaises(SystemExit):
+                SecretProvider.resolve(as_persona="anneux")
+
+    def test_persona_does_not_use_conflicting_gitea_user_env(self) -> None:
+        os.environ["GITEA_USER"] = "kiskaadee"
+        os.environ["GITEA_TOKEN"] = "token-for-kiskaadee"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None), \
+                 self.assertRaises(SystemExit):
+                SecretProvider.resolve(as_persona="anneux")
+
+    def test_persona_resolves_from_persona_env_token(self) -> None:
+        os.environ["GITEA_TOKEN_ANNEUX"] = "anne-env-token"
+        os.environ["GITHUB_TOKEN_ANNEUX"] = "anne-gh-env-token"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("pathlib.Path.home", return_value=Path(tmpdir)), \
+                 patch.object(SecretProvider, "_extract_sops_key", return_value=None), \
+                 patch.object(SecretProvider, "_extract_gt_token", return_value=None):
+                creds = SecretProvider.resolve(as_persona="anneux")
+                self.assertEqual(creds.gitea_token, "anne-env-token")
+                self.assertEqual(creds.github_token, "anne-gh-env-token")
+                self.assertEqual(creds.gitea_user, "anneux")
+                self.assertEqual(creds.github_user, "anneux")
+
+
+class TestTokenRedaction(unittest.TestCase):
+    """Test scrubbing and redaction of sensitive credentials on error paths."""
+
+    def test_redact_sensitive_scrubs_embedded_url_credentials(self) -> None:
+        raw = "Connection failed to https://alice:secret-token-12345@gitea.local/api/v1/user"
+        redacted = redact_sensitive(raw)
+        self.assertNotIn("secret-token-12345", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    def test_redact_sensitive_scrubs_explicit_values(self) -> None:
+        raw = "API error: token token-xyz-98765 is invalid"
+        redacted = redact_sensitive(raw, "token-xyz-98765")
+        self.assertNotIn("token-xyz-98765", redacted)
+        self.assertEqual(redacted, "API error: token [REDACTED] is invalid")
+
+    def test_gitea_client_redacts_token_in_http_error(self) -> None:
+        client = GiteaClient("https://gitea.local", "kiskaadee", "secret-gitea-token-999")
+        error_body = b'{"message": "Unauthorized with secret-gitea-token-999"}'
+        mock_http_error = urllib.error.HTTPError(
+            url="https://gitea.local/api/v1/user",
+            code=401,
+            msg="Unauthorized with secret-gitea-token-999",
+            hdrs={},
+            fp=io.BytesIO(error_body),
+        )
+        with patch("urllib.request.urlopen", side_effect=mock_http_error), \
+             self.assertRaises(RuntimeError) as ctx:
+            client._request("GET", "/api/v1/user")
+
+        self.assertNotIn("secret-gitea-token-999", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_github_client_redacts_token_in_http_error(self) -> None:
+        client = GitHubClient("kiskaadee", "secret-github-token-888")
+        error_body = b'{"message": "Bad credentials for secret-github-token-888"}'
+        mock_http_error = urllib.error.HTTPError(
+            url="https://api.github.com/user/repos",
+            code=401,
+            msg="Unauthorized for secret-github-token-888",
+            hdrs={},
+            fp=io.BytesIO(error_body),
+        )
+        with patch("urllib.request.urlopen", side_effect=mock_http_error), \
+             self.assertRaises(RuntimeError) as ctx:
+            client.create_empty_repo("test-repo")
+
+        self.assertNotIn("secret-github-token-888", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_gitea_client_redacts_push_mirror_remote_password(self) -> None:
+        client = GiteaClient("https://gitea.local", "kiskaadee", "gitea-token")
+        error_body = b'{"message": "Mirror failed using remote password super-secret-pass-777"}'
+        mock_http_error = urllib.error.HTTPError(
+            url="https://gitea.local/api/v1/repos/kiskaadee/myrepo/push_mirrors",
+            code=400,
+            msg="Mirror failed",
+            hdrs={},
+            fp=io.BytesIO(error_body),
+        )
+        with patch("urllib.request.urlopen", side_effect=mock_http_error), \
+             self.assertRaises(RuntimeError) as ctx:
+            client.create_push_mirror(
+                repo_name="myrepo",
+                remote_address="https://github.com/myorg/myrepo.git",
+                remote_username="ghuser",
+                remote_password="super-secret-pass-777",
+            )
+
+        self.assertNotIn("super-secret-pass-777", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+
+class TestCLIHelpWithoutTea(unittest.TestCase):
+    """Test CLI help executes without tea dependency."""
+
+    def test_help_executes_without_tea(self) -> None:
+        res = subprocess.run(
+            ["python3", "new_repo.py", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertNotIn("tea login", res.stdout)
+
 
 
 class TestTargetParsing(unittest.TestCase):
