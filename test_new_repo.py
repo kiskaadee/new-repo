@@ -37,14 +37,14 @@ class TestArgParsing(unittest.TestCase):
         args = parse_args()
         self.assertEqual(args.name, "sample-project")
         self.assertIsNone(args.org)
-        self.assertIsNone(args.github_org)
+        self.assertIsNone(args.gitea_org)
         self.assertFalse(args.private)
-        self.assertEqual(args.license, "Unlicense")
+        self.assertEqual(args.license, "unlicense")
         self.assertIsNone(args.template)
         self.assertFalse(args.no_mirror)
         self.assertFalse(args.no_clone)
         self.assertIsNone(args.as_persona)
-        self.assertIsNone(args.migrate)
+        self.assertIsNone(args.gitea_mirror)
 
     def test_as_persona_argument(self) -> None:
         import sys
@@ -53,16 +53,16 @@ class TestArgParsing(unittest.TestCase):
         args = parse_args()
         self.assertEqual(args.as_persona, "anneux")
 
-    def test_migrate_arguments(self) -> None:
+    def test_gitea_mirror_arguments(self) -> None:
         import sys
 
-        sys.argv = ["new-repo", "--migrate"]
+        sys.argv = ["new-repo", "--gitea-mirror"]
         args = parse_args()
-        self.assertEqual(args.migrate, "")
+        self.assertEqual(args.gitea_mirror, "")
 
-        sys.argv = ["new-repo", "--migrate", "https://github.com/octocat/Hello-World"]
+        sys.argv = ["new-repo", "--gitea-mirror", "https://github.com/octocat/Hello-World"]
         args = parse_args()
-        self.assertEqual(args.migrate, "https://github.com/octocat/Hello-World")
+        self.assertEqual(args.gitea_mirror, "https://github.com/octocat/Hello-World")
 
     def test_omitted_name_defaults_to_none(self) -> None:
         import sys
@@ -78,9 +78,9 @@ class TestArgParsing(unittest.TestCase):
             "new-repo",
             "open-api",
             "-o",
+            "my-gh-org",
+            "--gitea-org",
             "homelab",
-            "--github-org",
-            "homelab-gh",
             "--private",
             "-d",
             "My public API",
@@ -93,54 +93,74 @@ class TestArgParsing(unittest.TestCase):
         ]
         args = parse_args()
         self.assertEqual(args.name, "open-api")
-        self.assertEqual(args.org, "homelab")
-        self.assertEqual(args.github_org, "homelab-gh")
+        self.assertEqual(args.org, "my-gh-org")
+        self.assertEqual(args.gitea_org, "homelab")
         self.assertTrue(args.private)
         self.assertEqual(args.description, "My public API")
         self.assertEqual(args.license, "MIT")
         self.assertEqual(args.template, "template-fastapi")
         self.assertTrue(args.no_mirror)
         self.assertTrue(args.no_clone)
-        self.assertIsNone(args.migrate)
+        self.assertIsNone(args.gitea_mirror)
 
 
 class TestLicenseNormalization(unittest.TestCase):
-    """Test license identifier normalization against Gitea's registry."""
+    """Test license identifier normalization against GitHub's lowercase registry."""
 
     def test_unlicense_casing_variants(self) -> None:
-        self.assertEqual(normalize_license("UNLICENSE"), "Unlicense")
-        self.assertEqual(normalize_license("unlicense"), "Unlicense")
-        self.assertEqual(normalize_license("Unlicense"), "Unlicense")
+        self.assertEqual(normalize_license("UNLICENSE"), "unlicense")
+        self.assertEqual(normalize_license("unlicense"), "unlicense")
+        self.assertEqual(normalize_license("Unlicense"), "unlicense")
 
     def test_common_licenses_case_insensitivity(self) -> None:
-        self.assertEqual(normalize_license("mit"), "MIT")
-        self.assertEqual(normalize_license("MIT"), "MIT")
-        self.assertEqual(normalize_license("apache-2.0"), "Apache-2.0")
-        self.assertEqual(normalize_license("APACHE-2.0"), "Apache-2.0")
-        self.assertEqual(normalize_license("gpl-3.0"), "GPL-3.0")
-        self.assertEqual(normalize_license("bsd-3-clause"), "BSD-3-Clause")
+        self.assertEqual(normalize_license("mit"), "mit")
+        self.assertEqual(normalize_license("MIT"), "mit")
+        self.assertEqual(normalize_license("apache-2.0"), "apache-2.0")
+        self.assertEqual(normalize_license("APACHE-2.0"), "apache-2.0")
+        self.assertEqual(normalize_license("gpl-3.0"), "gpl-3.0")
+        self.assertEqual(normalize_license("bsd-3-clause"), "bsd-3-clause")
 
     def test_empty_and_whitespace_licenses(self) -> None:
         self.assertEqual(normalize_license(""), "")
         self.assertEqual(normalize_license("   "), "")
         self.assertEqual(normalize_license(None), "")
 
-    def test_unrecognized_license_passthrough(self) -> None:
-        self.assertEqual(normalize_license("Custom-Proprietary"), "Custom-Proprietary")
+    def test_unrecognized_license_lowercase(self) -> None:
+        self.assertEqual(normalize_license("Custom-Proprietary"), "custom-proprietary")
 
-    def test_gitea_client_create_repo_normalizes_license(self) -> None:
+    def test_github_client_create_repo_normalizes_license(self) -> None:
+        client = GitHubClient("kiskaadee", "secret-token")
+        with patch.object(client, "_request", return_value={}) as mock_req:
+            client.create_repo(
+                "my-repo", auto_init=True, license_template="UNLICENSE"
+            )
+            mock_req.assert_called_once()
+            payload = mock_req.call_args[0][2]
+            self.assertEqual(payload["license_template"], "unlicense")
+            self.assertTrue(payload["auto_init"])
+
+        with patch.object(client, "_request", return_value={}) as mock_req:
+            client.create_repo("my-repo-no-license", auto_init=True, license_template="")
+            mock_req.assert_called_once()
+            payload = mock_req.call_args[0][2]
+            self.assertNotIn("license_template", payload)
+
+    def test_gitea_migrate_repo_supports_pull_mirror(self) -> None:
         client = GiteaClient("https://gitea.local", "kiskaadee", "secret-token")
         with patch.object(client, "_request", return_value={}) as mock_req:
-            client.create_repo("my-repo", license_name="UNLICENSE")
+            client.migrate_repo(
+                clone_addr="https://github.com/kiskaadee/my-repo.git",
+                repo_name="my-repo",
+                github_token="gh-secret",
+                private=True,
+                repo_owner="kiskaadee",
+                mirror=True,
+            )
             mock_req.assert_called_once()
             payload = mock_req.call_args[0][2]
-            self.assertEqual(payload["license"], "Unlicense")
-
-        with patch.object(client, "_request", return_value={}) as mock_req:
-            client.create_repo("my-repo-no-license", license_name="")
-            mock_req.assert_called_once()
-            payload = mock_req.call_args[0][2]
-            self.assertNotIn("license", payload)
+            self.assertTrue(payload["mirror"])
+            self.assertTrue(payload["private"])
+            self.assertEqual(payload["service"], "github")
 
 
 class TestOrganizationAndTargetResolution(unittest.TestCase):
