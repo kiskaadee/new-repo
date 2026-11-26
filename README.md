@@ -44,6 +44,7 @@ Options:
   -t, --template        Optional GitHub template repository ('[owner/]template-name')
   -M, --no-mirror       Disable automatic homelab pull mirroring to Gitea
   --no-clone            Skip cloning the repository locally after creation
+  --empty               Create an empty GitHub repository with auto_init=False (no initial commit)
   --as PERSONA          Persona / login identity to provision as (e.g. anneux)
   -h, --help            Show help message and exit
 ```

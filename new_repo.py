@@ -1087,6 +1087,12 @@ def parse_args() -> argparse.Namespace:
         help="Skip cloning the repository locally after creation",
     )
     parser.add_argument(
+        "--empty",
+        action="store_true",
+        default=False,
+        help="Create an empty GitHub repository with auto_init=False (no initial README or license commit)",
+    )
+    parser.add_argument(
         "--as",
         dest="as_persona",
         type=str,
@@ -1240,19 +1246,21 @@ def main() -> None:
         print(f"   Mode: Greenfield creation at '{target_dir}'")
 
     # 2. Provision GitHub Primary Repository
+    if args.empty and args.template:
+        print("❌ Error: --empty cannot be combined with --template.", file=sys.stderr)
+        sys.exit(1)
+
     github_html_url: str
     github_ssh_url: str
     try:
-        if is_existing_git:
+        if is_existing_git or args.empty:
             print(
-                "🏗️  Creating empty primary repository on GitHub (preserving local history)..."
+                "🏗️  Creating empty primary repository on GitHub (auto_init=False)..."
             )
-            res = github_client.create_repo(
+            res = github_client.create_empty_repo(
                 name=repo_name,
                 private=is_private,
                 description=args.description,
-                auto_init=False,
-                license_template="",
                 org=target_org,
             )
         elif args.template:

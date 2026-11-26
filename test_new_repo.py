@@ -43,8 +43,18 @@ class TestArgParsing(unittest.TestCase):
         self.assertIsNone(args.template)
         self.assertFalse(args.no_mirror)
         self.assertFalse(args.no_clone)
+        self.assertFalse(args.empty)
         self.assertIsNone(args.as_persona)
         self.assertIsNone(args.gitea_mirror)
+
+    def test_empty_argument(self) -> None:
+        import sys
+
+        sys.argv = ["new-repo", "sample-project", "--empty", "--no-mirror", "--no-clone"]
+        args = parse_args()
+        self.assertTrue(args.empty)
+        self.assertTrue(args.no_mirror)
+        self.assertTrue(args.no_clone)
 
     def test_as_persona_argument(self) -> None:
         import sys
