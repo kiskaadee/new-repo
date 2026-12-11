@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""new-repo: Automated repository provisioning across Gitea and GitHub push mirrors.
+"""new-repo: Automated repository provisioning on GitHub with optional Gitea pull mirroring.
 
-This tool provisions a sovereign primary repository on self-hosted Gitea (with license,
-auto-init, or template), provisions an empty offsite backup repository on GitHub,
-registers Gitea automated push mirroring with in-memory authentication, and
-clones the working tree locally.
+This tool provisions a primary repository on GitHub (with license, auto-init, empty,
+or template), clones or links the working tree locally, and optionally registers an
+automated server-side pull mirror on self-hosted Gitea when requested via `-m`/`--mirror`
+or `--gitea-mirror`.
 
 Architecture & Design:
-- Primary Configuration Contract: 12-Factor Environment Variables (`GITEA_TOKEN`, `GITHUB_TOKEN`).
+- Primary Configuration Contract: 12-Factor Environment Variables (`GITHUB_TOKEN`, optional `GITEA_TOKEN`).
 - Workstation Secret Fallback: Mozilla SOPS / Age RAM decryption when environment variables are unset.
 - Zero External Dependencies: Built strictly with Python 3 standard library modules.
 - Type Safety & Standards: Full static type annotations (Pyright) and Ruff formatted.
@@ -154,14 +154,20 @@ class SecretProvider:
         return None
 
     @classmethod
-    def resolve(cls, as_persona: str | None = None) -> Credentials:
+    def resolve(
+        cls,
+        as_persona: str | None = None,
+        require_gitea: bool = True,
+    ) -> Credentials:
         """Resolve all necessary credentials following the multi-tier hierarchy.
 
         Args:
             as_persona: Optional persona/login name (e.g. 'anneux').
+            require_gitea: When False, skip Gitea token resolution so GitHub-only
+                provisioning works without Gitea credentials or connectivity.
 
         Raises:
-            SystemExit: If Gitea or GitHub tokens cannot be resolved from any source.
+            SystemExit: If required tokens cannot be resolved from any source.
         """
         # Load local .env if present
         dotenv = cls._load_dotenv(Path.cwd() / ".env")
@@ -210,12 +216,26 @@ class SecretProvider:
                     break
 
             gitea_user = persona_norm
-            gitea_token = (
-                persona_env_token
-                or (cls._extract_sops_key(["gitea", "token"], persona_sops) if persona_sops else None)
-                or (cls._extract_sops_key(["gitea", "api_token"], persona_sops) if persona_sops else None)
-                or cls._extract_gt_token(target_persona=persona_norm)
-            )
+            gitea_token: str = ""
+            if require_gitea:
+                resolved_gitea_token = (
+                    persona_env_token
+                    or (cls._extract_sops_key(["gitea", "token"], persona_sops) if persona_sops else None)
+                    or (cls._extract_sops_key(["gitea", "api_token"], persona_sops) if persona_sops else None)
+                    or cls._extract_gt_token(target_persona=persona_norm)
+                )
+                if not resolved_gitea_token:
+                    print(
+                        f"Error: Unable to resolve Gitea API token for persona '{gitea_user}'.\n"
+                        "To provide credentials for this persona, either:\n"
+                        "  1. Export GITEA_TOKEN in your environment (or define in a .env file)\n"
+                        f"  2. Add 'gitea.token' or 'gitea.api_token' to ~/Config/secrets.{persona_norm}.yaml (or {persona_norm}-secrets.yaml) via SOPS\n"
+                        f"  3. Authenticate the persona using 'gt auth login --user {gitea_user}'\n\n"
+                        "Note: In Gitea, generate a token at: User Settings -> Applications -> Manage Access Tokens.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                gitea_token = resolved_gitea_token
 
             github_user = get_val("GITHUB_USER") or persona_norm
             github_token = (
@@ -228,18 +248,6 @@ class SecretProvider:
                 get_val("GITEA_SSH_KEY")
                 or (cls._extract_sops_key(["gitea", "ssh_key"], persona_sops) if persona_sops else None)
             )
-
-            if not gitea_token:
-                print(
-                    f"Error: Unable to resolve Gitea API token for persona '{gitea_user}'.\n"
-                    "To provide credentials for this persona, either:\n"
-                    "  1. Export GITEA_TOKEN in your environment (or define in a .env file)\n"
-                    f"  2. Add 'gitea.token' or 'gitea.api_token' to ~/Config/secrets.{persona_norm}.yaml (or {persona_norm}-secrets.yaml) via SOPS\n"
-                    f"  3. Authenticate the persona using 'gt auth login --user {gitea_user}'\n\n"
-                    "Note: In Gitea, generate a token at: User Settings -> Applications -> Manage Access Tokens.",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
 
             if not github_token:
                 print(
@@ -270,14 +278,28 @@ class SecretProvider:
             homelab_secrets = next((p for p in homelab_candidates if p and p.is_file()), None)
 
             gitea_user = get_val("GITEA_USER") or "kiskaadee"
-            gitea_token = (
-                get_val("GITEA_TOKEN")
-                or cls._extract_sops_key(["gitea", "token"], config_secrets)
-                or cls._extract_sops_key(["gitea", "api_token"], config_secrets)
-                or (cls._extract_sops_key(["gitea", "token"], homelab_secrets) if homelab_secrets else None)
-                or (cls._extract_sops_key(["gitea", "api_token"], homelab_secrets) if homelab_secrets else None)
-                or cls._extract_gt_token()
-            )
+            gitea_token = ""
+            if require_gitea:
+                resolved_gitea_token = (
+                    get_val("GITEA_TOKEN")
+                    or cls._extract_sops_key(["gitea", "token"], config_secrets)
+                    or cls._extract_sops_key(["gitea", "api_token"], config_secrets)
+                    or (cls._extract_sops_key(["gitea", "token"], homelab_secrets) if homelab_secrets else None)
+                    or (cls._extract_sops_key(["gitea", "api_token"], homelab_secrets) if homelab_secrets else None)
+                    or cls._extract_gt_token()
+                )
+                if not resolved_gitea_token:
+                    print(
+                        f"Error: Unable to resolve Gitea API token for user '{gitea_user}'.\n"
+                        "To provide credentials, either:\n"
+                        "  1. Export GITEA_TOKEN in your environment (or define in a .env file)\n"
+                        "  2. Add 'gitea.api_token' to ~/Config/secrets.yaml via SOPS\n"
+                        "  3. Authenticate using 'gt auth login'\n\n"
+                        "Note: In Gitea, generate a token at: User Settings -> Applications -> Manage Access Tokens.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                gitea_token = resolved_gitea_token
 
             github_user = get_val("GITHUB_USER") or "kiskaadee"
             github_token = (
@@ -293,18 +315,6 @@ class SecretProvider:
                 or cls._extract_sops_key(["gitea", "ssh_key"], config_secrets)
                 or (cls._extract_sops_key(["gitea", "ssh_key"], homelab_secrets) if homelab_secrets else None)
             )
-
-            if not gitea_token:
-                print(
-                    f"Error: Unable to resolve Gitea API token for user '{gitea_user}'.\n"
-                    "To provide credentials, either:\n"
-                    "  1. Export GITEA_TOKEN in your environment (or define in a .env file)\n"
-                    "  2. Add 'gitea.api_token' to ~/Config/secrets.yaml via SOPS\n"
-                    "  3. Authenticate using 'gt auth login'\n\n"
-                    "Note: In Gitea, generate a token at: User Settings -> Applications -> Manage Access Tokens.",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
 
             if not github_token:
                 print(
@@ -1023,7 +1033,7 @@ def parse_args() -> argparse.Namespace:
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
         prog="new-repo",
-        description="Provision repositories on GitHub with an automated Gitea pull mirror.",
+        description="Provision repositories on GitHub, with optional automated Gitea pull mirroring.",
     )
     parser.add_argument(
         "name",
@@ -1074,11 +1084,11 @@ def parse_args() -> argparse.Namespace:
         help="Optional GitHub template repository ('[owner/]template-name')",
     )
     parser.add_argument(
-        "-M",
-        "--no-mirror",
+        "-m",
+        "--mirror",
         action="store_true",
         default=False,
-        help="Disable automatic homelab pull mirroring to Gitea",
+        help="Also create an automated homelab pull mirror on Gitea (default: GitHub only)",
     )
     parser.add_argument(
         "--no-clone",
@@ -1116,22 +1126,30 @@ def main() -> None:
     is_private: bool = args.private
 
     # 1. Resolve Credentials
-    creds = SecretProvider.resolve(as_persona=args.as_persona)
-    gitea_client = GiteaClient(
-        base_url=creds.gitea_url,
-        user=creds.gitea_user,
-        token=creds.gitea_token,
+    needs_gitea: bool = (args.gitea_mirror is not None) or args.mirror
+    creds = SecretProvider.resolve(
+        as_persona=args.as_persona,
+        require_gitea=needs_gitea,
+    )
+    gitea_client: GiteaClient | None = (
+        GiteaClient(
+            base_url=creds.gitea_url,
+            user=creds.gitea_user,
+            token=creds.gitea_token,
+        )
+        if needs_gitea
+        else None
     )
     github_client = GitHubClient(
         user=creds.github_user,
         token=creds.github_token,
     )
-    gitea_host = creds.gitea_url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
 
     # --------------------------------------------------------------------------
     # Attach Gitea Pull Mirror Workflow (--gitea-mirror)
     # --------------------------------------------------------------------------
     if args.gitea_mirror is not None:
+        assert gitea_client is not None
         try:
             mirrored_name, gh_owner, gh_clone_url = parse_github_target(
                 args.gitea_mirror, Path.cwd()
@@ -1208,7 +1226,7 @@ def main() -> None:
         return
 
     # --------------------------------------------------------------------------
-    # Standard Provisioning Workflow (GitHub Primary + Gitea Pull Mirror)
+    # Standard Provisioning Workflow (GitHub Primary + Optional Gitea Pull Mirror)
     # --------------------------------------------------------------------------
     try:
         repo_name, target_dir, is_existing_git, target_org = determine_target(
@@ -1228,7 +1246,13 @@ def main() -> None:
     )
     gitea_owner = gitea_org or creds.gitea_user
 
-    if not gitea_org:
+    if gitea_org and not args.mirror:
+        print(
+            "⚠️  Ignoring --gitea-org because -m/--mirror was not specified.",
+            file=sys.stderr,
+        )
+
+    if args.mirror and gitea_client is not None and not gitea_org:
         auth_user = gitea_client.get_authenticated_user()
         if auth_user and auth_user.lower() != gitea_owner.lower():
             print(
@@ -1322,9 +1346,9 @@ def main() -> None:
             ssh_key=creds.ssh_key,
         )
 
-    # 4. Provision Gitea Pull Mirror
+    # 4. Provision Gitea Pull Mirror (opt-in via -m/--mirror)
     gitea_html_url: str | None = None
-    if not args.no_mirror:
+    if args.mirror and gitea_client is not None:
         print("🪞 Provisioning homelab pull mirror on Gitea...")
         try:
             if gitea_org:

@@ -14,10 +14,12 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from new_repo import (
+    Credentials,
     GiteaClient,
     GitHubClient,
     SecretProvider,
     determine_target,
+    main,
     normalize_license,
     parse_args,
     parse_github_target,
@@ -41,7 +43,7 @@ class TestArgParsing(unittest.TestCase):
         self.assertFalse(args.private)
         self.assertEqual(args.license, "unlicense")
         self.assertIsNone(args.template)
-        self.assertFalse(args.no_mirror)
+        self.assertFalse(args.mirror)
         self.assertFalse(args.no_clone)
         self.assertFalse(args.empty)
         self.assertIsNone(args.as_persona)
@@ -50,11 +52,22 @@ class TestArgParsing(unittest.TestCase):
     def test_empty_argument(self) -> None:
         import sys
 
-        sys.argv = ["new-repo", "sample-project", "--empty", "--no-mirror", "--no-clone"]
+        sys.argv = ["new-repo", "sample-project", "--empty", "--no-clone"]
         args = parse_args()
         self.assertTrue(args.empty)
-        self.assertTrue(args.no_mirror)
+        self.assertFalse(args.mirror)
         self.assertTrue(args.no_clone)
+
+    def test_mirror_flag_short_and_long(self) -> None:
+        import sys
+
+        sys.argv = ["new-repo", "sample-project", "-m"]
+        args = parse_args()
+        self.assertTrue(args.mirror)
+
+        sys.argv = ["new-repo", "sample-project", "--mirror"]
+        args = parse_args()
+        self.assertTrue(args.mirror)
 
     def test_as_persona_argument(self) -> None:
         import sys
@@ -98,7 +111,7 @@ class TestArgParsing(unittest.TestCase):
             "MIT",
             "-t",
             "template-fastapi",
-            "-M",
+            "-m",
             "--no-clone",
         ]
         args = parse_args()
@@ -109,7 +122,7 @@ class TestArgParsing(unittest.TestCase):
         self.assertEqual(args.description, "My public API")
         self.assertEqual(args.license, "MIT")
         self.assertEqual(args.template, "template-fastapi")
-        self.assertTrue(args.no_mirror)
+        self.assertTrue(args.mirror)
         self.assertTrue(args.no_clone)
         self.assertIsNone(args.gitea_mirror)
 
@@ -445,6 +458,19 @@ class TestSecretResolutionPrecedence(unittest.TestCase):
         ):
             SecretProvider.resolve()
 
+    def test_resolve_github_only_skips_gitea_token_requirement(self) -> None:
+        os.environ["GITHUB_TOKEN"] = "gh-only-token"
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", return_value=None),
+            patch.object(SecretProvider, "_extract_gt_token") as mock_gt,
+        ):
+            creds = SecretProvider.resolve(require_gitea=False)
+            self.assertEqual(creds.github_token, "gh-only-token")
+            self.assertEqual(creds.gitea_token, "")
+            mock_gt.assert_not_called()
+
 
 class TestPersonaIsolation(unittest.TestCase):
     """Test strict persona isolation and non-fallback guarantees."""
@@ -550,6 +576,20 @@ class TestPersonaIsolation(unittest.TestCase):
             self.assertEqual(creds.github_token, "anne-gh-env-token")
             self.assertEqual(creds.gitea_user, "anneux")
             self.assertEqual(creds.github_user, "anneux")
+
+    def test_persona_github_only_skips_gitea_token_requirement(self) -> None:
+        os.environ["GITHUB_TOKEN_ANNEUX"] = "anne-gh-only-token"
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.home", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "_extract_sops_key", return_value=None),
+            patch.object(SecretProvider, "_extract_gt_token") as mock_gt,
+        ):
+            creds = SecretProvider.resolve(as_persona="anneux", require_gitea=False)
+            self.assertEqual(creds.github_token, "anne-gh-only-token")
+            self.assertEqual(creds.gitea_token, "")
+            mock_gt.assert_not_called()
 
 
 class TestTokenRedaction(unittest.TestCase):
@@ -779,6 +819,76 @@ class TestReconfigureLocalRemotes(unittest.TestCase):
                 text=True,
             ).strip()
             self.assertEqual(github_url, "https://github.com/octocat/Hello-World.git")
+
+
+class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
+    """Test that main() defaults to GitHub-only and mirrors to Gitea only when requested."""
+
+    def test_default_skips_gitea_completely(self) -> None:
+        import sys
+
+        creds = Credentials(
+            gitea_url="https://gitea.local",
+            gitea_user="kiskaadee",
+            gitea_token="",
+            github_user="kiskaadee",
+            github_token="gh-token",
+        )
+        gh_resp = {
+            "owner": {"login": "kiskaadee"},
+            "ssh_url": "git@github.com:kiskaadee/gh-only.git",
+            "html_url": "https://github.com/kiskaadee/gh-only",
+        }
+        sys.argv = ["new-repo", "gh-only", "--no-clone"]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "resolve", return_value=creds) as mock_resolve,
+            patch.object(GitHubClient, "create_repo", return_value=gh_resp) as mock_gh,
+            patch("new_repo.GiteaClient") as mock_gitea_cls,
+        ):
+            main()
+            mock_resolve.assert_called_once_with(as_persona=None, require_gitea=False)
+            mock_gh.assert_called_once()
+            mock_gitea_cls.assert_not_called()
+
+    def test_mirror_flag_provisions_gitea_pull_mirror(self) -> None:
+        import sys
+
+        creds = Credentials(
+            gitea_url="https://gitea.local",
+            gitea_user="kiskaadee",
+            gitea_token="gitea-token",
+            github_user="kiskaadee",
+            github_token="gh-token",
+        )
+        gh_resp = {
+            "owner": {"login": "kiskaadee"},
+            "ssh_url": "git@github.com:kiskaadee/mirrored.git",
+            "html_url": "https://github.com/kiskaadee/mirrored",
+        }
+        gitea_resp = {
+            "owner": {"username": "kiskaadee"},
+            "html_url": "https://gitea.local/kiskaadee/mirrored",
+        }
+        sys.argv = ["new-repo", "mirrored", "--mirror", "--no-clone"]
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
+            patch.object(SecretProvider, "resolve", return_value=creds) as mock_resolve,
+            patch.object(GitHubClient, "create_repo", return_value=gh_resp) as mock_gh,
+            patch.object(
+                GiteaClient, "get_authenticated_user", return_value="kiskaadee"
+            ),
+            patch.object(
+                GiteaClient, "migrate_repo", return_value=gitea_resp
+            ) as mock_migrate,
+        ):
+            main()
+            mock_resolve.assert_called_once_with(as_persona=None, require_gitea=True)
+            mock_gh.assert_called_once()
+            mock_migrate.assert_called_once()
+            self.assertTrue(mock_migrate.call_args.kwargs["mirror"])
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
 # `new-repo` — Automated Repository Provisioning CLI
 
-`new-repo` is a portable, zero-dependency Python 3 command-line utility designed to automate repository provisioning across a dual-forge Git topology:
-- **Primary Forge**: **GitHub** for cloud availability, issue/project planning, and CI/CD automation.
-- **Backup Forge**: Self-hosted **Gitea** for homelab redundancy via automated server-side **pull mirroring**.
+`new-repo` is a portable, zero-dependency Python 3 command-line utility designed to automate repository provisioning on GitHub with optional homelab Gitea mirroring:
+- **Primary Forge (Default)**: **GitHub** for cloud availability, issue/project planning, and CI/CD automation.
+- **Optional Backup Forge (`-m` / `--mirror`, `--gitea-mirror`)**: Self-hosted **Gitea** for homelab redundancy via automated server-side **pull mirroring** when explicitly requested.
 
-It automates the multi-step setup required to create a repository on GitHub, prepare a local working tree, and attach a Gitea pull mirror in a single command.
+It automates the multi-step setup required to create a repository on GitHub, prepare a local working tree, and optionally attach a Gitea pull mirror in a single command.
 
 ---
 
@@ -42,7 +42,7 @@ Options:
   -d, --description     Optional repository description string
   -l, --license         GitHub license template identifier (default: unlicense, pass "" to disable)
   -t, --template        Optional GitHub template repository ('[owner/]template-name')
-  -M, --no-mirror       Disable automatic homelab pull mirroring to Gitea
+  -m, --mirror          Also create an automated homelab pull mirror on Gitea (default: GitHub only)
   --no-clone            Skip cloning the repository locally after creation
   --empty               Create an empty GitHub repository with auto_init=False (no initial commit)
   --as PERSONA          Persona / login identity to provision as (e.g. anneux)
@@ -52,25 +52,25 @@ Options:
 ### Examples
 
 ```bash
-# 1. Standard greenfield creation (Public GitHub + Gitea pull mirror + unlicense + auto-clone)
+# 1. Standard greenfield creation (Public GitHub + unlicense + auto-clone; GitHub-only by default)
 new-repo service-api
 
-# 2. Provision as a specific agent persona (binds GitHub/Gitea credentials and SSH keys to persona)
+# 2. Provision with an automated homelab Gitea pull mirror
+new-repo service-api --mirror
+
+# 3. Provision as a specific agent persona (binds GitHub/Gitea credentials and SSH keys to persona)
 new-repo frontend-app --as anneux
 
-# 3. Provision under a GitHub organization (via shorthand or -o/--org flag)
+# 4. Provision under a GitHub organization (via shorthand or -o/--org flag)
 new-repo my-org/core
 new-repo core -o my-org
 
-# 4. Attach remotes & push an existing local repository (into personal account or organization)
+# 5. Attach remotes & push an existing local repository (into personal account or organization)
 cd ~/Projects/my-existing-app
 new-repo -o my-org
 
-# 5. Provision from an existing GitHub template
+# 6. Provision from an existing GitHub template
 new-repo web-client --template template-react-app
-
-# 6. GitHub-only repository (no Gitea pull mirror)
-new-repo cloud-only --no-mirror
 
 # 7. Private repository with MIT license
 new-repo utility-lib --private --license mit
@@ -154,7 +154,7 @@ sequenceDiagram
         Git-->>CLI: Working tree cloned to ./<repo-name>
     end
 
-    opt Homelab Pull Mirror Enabled (Default)
+    opt Homelab Pull Mirror Enabled (-m / --mirror)
         CLI->>Gitea: POST /api/v1/repos/migrate (mirror=True, service=github, auth_token=gh_token)
         Gitea->>GitHub: Server-to-server pull mirror sync
         Gitea-->>CLI: Pull mirror registered
