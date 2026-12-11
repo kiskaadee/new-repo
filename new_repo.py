@@ -35,20 +35,20 @@ from typing import Any
 
 @dataclass(frozen=True)
 class Credentials:
-    """Resolved credentials and endpoint targets for Gitea and GitHub APIs.
+    """Resolved credentials and endpoint targets for GitHub and optional Gitea APIs.
 
     Attributes:
         gitea_url: Base HTTPS/HTTP URL of the Gitea instance (e.g. 'https://gitea.roadtotech.me').
-        gitea_user: Gitea username owning the primary repository.
-        gitea_token: Gitea Personal Access Token with repository read/write permissions.
-        github_user: GitHub username owning the offsite backup mirror repository.
+        gitea_user: Gitea username owning optional pull-mirror repositories.
+        gitea_token: Optional Gitea Personal Access Token (None when Gitea mirroring is not requested).
+        github_user: GitHub username owning the primary repository.
         github_token: GitHub Personal Access Token with repository creation permissions.
         ssh_key: Optional path to dedicated SSH identity file for git operations.
     """
 
     gitea_url: str
     gitea_user: str
-    gitea_token: str
+    gitea_token: str | None
     github_user: str
     github_token: str
     ssh_key: str | None = None
@@ -216,7 +216,7 @@ class SecretProvider:
                     break
 
             gitea_user = persona_norm
-            gitea_token: str = ""
+            gitea_token: str | None = None
             if require_gitea:
                 resolved_gitea_token = (
                     persona_env_token
@@ -278,7 +278,7 @@ class SecretProvider:
             homelab_secrets = next((p for p in homelab_candidates if p and p.is_file()), None)
 
             gitea_user = get_val("GITEA_USER") or "kiskaadee"
-            gitea_token = ""
+            gitea_token = None
             if require_gitea:
                 resolved_gitea_token = (
                     get_val("GITEA_TOKEN")
@@ -1140,7 +1140,7 @@ def main() -> None:
             user=creds.gitea_user,
             token=creds.gitea_token,
         )
-        if needs_gitea
+        if needs_gitea and creds.gitea_token is not None
         else None
     )
     github_client = GitHubClient(
@@ -1152,7 +1152,8 @@ def main() -> None:
     # Attach Gitea Pull Mirror Workflow (--gitea-mirror)
     # --------------------------------------------------------------------------
     if args.gitea_mirror is not None:
-        assert gitea_client is not None
+        if gitea_client is None:
+            raise RuntimeError("Gitea client was not initialized for --gitea-mirror.")
         try:
             mirrored_name, gh_owner, gh_clone_url = parse_github_target(
                 args.gitea_mirror, Path.cwd()

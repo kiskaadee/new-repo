@@ -11,7 +11,7 @@ It automates the multi-step setup required to create a repository on GitHub, pre
 ## 🎯 Key Design Principles
 
 1. **Zero External Dependencies**: Built strictly with Python 3 standard library modules (`urllib.request`, `argparse`, `json`, `subprocess`, `dataclasses`, `typing`). Requires no virtual environment, compilation step, or third-party package installation.
-2. **Universal Portability (12-Factor)**: Standard environment variables (`GITEA_TOKEN`, `GITHUB_TOKEN`) and optional `.env` files serve as the primary configuration contract. The utility runs out-of-the-box on any POSIX system, container, or CI/CD runner.
+2. **Universal Portability (12-Factor)**: Standard environment variables (`GITHUB_TOKEN`, plus optional `GITEA_TOKEN` when mirroring) and optional `.env` files serve as the primary configuration contract. The utility runs out-of-the-box on any POSIX system, container, or CI/CD runner.
 3. **In-Memory Credential Safety**: Tokens are injected exclusively via native HTTPS authorization headers. Secrets are never passed as command-line arguments to subprocesses, preventing exposure in system process tables (`ps`, `/proc/$PID/cmdline`) or persistent disk logs.
 4. **Resilient Failure Recovery**: Adheres to a *retain-and-report* policy. If homelab Gitea pull-mirror registration encounters an error after the primary GitHub repository is created, the GitHub repository is preserved and diagnostic URLs are printed for manual review or `--gitea-mirror` retry.
 5. **Strict Static Typing**: Enforces full static type hints validated via **Pyright** and formatted/linted via **Ruff**.
@@ -58,7 +58,7 @@ new-repo service-api
 # 2. Provision with an automated homelab Gitea pull mirror
 new-repo service-api --mirror
 
-# 3. Provision as a specific agent persona (binds GitHub/Gitea credentials and SSH keys to persona)
+# 3. Provision as a specific agent persona (binds persona credentials and SSH keys)
 new-repo frontend-app --as anneux
 
 # 4. Provision under a GitHub organization (via shorthand or -o/--org flag)
@@ -89,8 +89,10 @@ The script resolves credentials from standard environment variables:
 
 ```bash
 # Required
-export GITEA_TOKEN="your_gitea_personal_access_token"
 export GITHUB_TOKEN="your_github_personal_access_token"
+
+# Optional (required only when using -m/--mirror or --gitea-mirror)
+export GITEA_TOKEN="your_gitea_personal_access_token"
 
 # Optional overrides (defaults shown)
 export GITEA_URL="https://gitea.example.com"
@@ -135,7 +137,7 @@ sequenceDiagram
 
     User->>CLI: new-repo <repo-name> [flags]
     CLI->>SP: Resolve API credentials
-    SP-->>CLI: Credentials (GitHub token, Gitea token)
+    SP-->>CLI: Credentials (GitHub token; Gitea token if mirroring)
 
     alt Existing Local Git Repo
         CLI->>GitHub: POST /user/repos or /orgs/{org}/repos (auto_init=False)

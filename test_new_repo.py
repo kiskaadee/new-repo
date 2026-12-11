@@ -482,7 +482,7 @@ class TestSecretResolutionPrecedence(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
             self.assertEqual(creds.github_token, "gh-only-token")
-            self.assertEqual(creds.gitea_token, "")
+            self.assertIsNone(creds.gitea_token)
             mock_run.assert_not_called()
 
     def test_resolve_require_gitea_exits_when_only_github_token_present(self) -> None:
@@ -642,7 +642,7 @@ class TestPersonaIsolation(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
             self.assertEqual(creds.github_token, "anne-gh-only-token")
-            self.assertEqual(creds.gitea_token, "")
+            self.assertIsNone(creds.gitea_token)
             mock_run.assert_not_called()
 
     def test_persona_github_only_exits_without_root_sops_fallback(self) -> None:
