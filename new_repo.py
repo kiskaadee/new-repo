@@ -567,9 +567,12 @@ class GiteaClient:
             with urllib.request.urlopen(req) as resp:
                 return resp.status == 200
         except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return False
-            raw_err = e.read().decode("utf-8", errors="replace")
+            try:
+                if e.code == 404:
+                    return False
+                raw_err = e.read().decode("utf-8", errors="replace")
+            finally:
+                e.close()
             sanitized_err = redact_sensitive(raw_err, self.token)
             sanitized_reason = redact_sensitive(str(e.reason), self.token)
             raise RuntimeError(

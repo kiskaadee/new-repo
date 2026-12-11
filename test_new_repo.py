@@ -912,7 +912,15 @@ class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
         self.orig_env = os.environ.copy()
         for k in list(os.environ.keys()):
             if k.startswith(
-                ("GITEA_", "GITHUB_", "NEW_REPO_", "TEA_", "SECRETS_FILE", "HOMELAB_")
+                (
+                    "GITEA_",
+                    "GITHUB_",
+                    "NEW_REPO_",
+                    "TEA_",
+                    "SECRETS_FILE",
+                    "HOMELAB_",
+                    "PERSONA_SECRETS_FILE",
+                )
             ):
                 del os.environ[k]
 
@@ -933,7 +941,7 @@ class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
         assert isinstance(req.data, bytes), f"Expected bytes body, got {type(req.data)}"
         return json.loads(req.data.decode("utf-8"))
 
-    def test_default_creation_calls_only_github_and_skips_gitea(self) -> None:
+    def test_default_creation_calls_only_github(self) -> None:
         orig_cwd = os.getcwd()
         recorded_requests: list[urllib.request.Request] = []
 
@@ -970,7 +978,7 @@ class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
             ["https://api.github.com/user/repos"],
         )
 
-    def test_mirror_flag_creates_github_repo_and_gitea_pull_mirror(self) -> None:
+    def test_mirror_flag_provisions_gitea_pull_mirror(self) -> None:
         orig_cwd = os.getcwd()
         recorded_requests: list[urllib.request.Request] = []
 
@@ -1025,12 +1033,10 @@ class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
         self.assertEqual(body["clone_addr"], "https://github.com/kiskaadee/mirrored.git")
         self.assertEqual(body["repo_name"], "mirrored")
 
-    def test_gitea_org_without_mirror_warns_and_skips_gitea(self) -> None:
+    def test_gitea_org_without_mirror_emits_stderr_warning(self) -> None:
         orig_cwd = os.getcwd()
-        recorded_urls: list[str] = []
 
         def fake_urlopen(req: urllib.request.Request) -> MagicMock:
-            recorded_urls.append(req.full_url)
             if req.full_url == "https://api.github.com/user/repos":
                 return self._json_response(
                     {
@@ -1062,6 +1068,42 @@ class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
                 os.chdir(orig_cwd)
 
         self.assertIn("Ignoring --gitea-org", stderr_buf.getvalue())
+
+    def test_gitea_org_without_mirror_skips_gitea_requests(self) -> None:
+        orig_cwd = os.getcwd()
+        recorded_urls: list[str] = []
+
+        def fake_urlopen(req: urllib.request.Request) -> MagicMock:
+            recorded_urls.append(req.full_url)
+            if req.full_url == "https://api.github.com/user/repos":
+                return self._json_response(
+                    {
+                        "owner": {"login": "kiskaadee"},
+                        "ssh_url": "git@github.com:kiskaadee/gh-only.git",
+                        "html_url": "https://github.com/kiskaadee/gh-only",
+                    }
+                )
+            raise AssertionError(f"Unexpected HTTP call: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-only-token"
+            os.environ["GITHUB_USER"] = "kiskaadee"
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch(
+                        "sys.argv",
+                        ["new-repo", "gh-only", "--gitea-org", "homelab", "--no-clone"],
+                    ),
+                    patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    main()
+            finally:
+                os.chdir(orig_cwd)
+
         self.assertEqual(recorded_urls, ["https://api.github.com/user/repos"])
 
     def test_whitespace_gitea_org_without_mirror_does_not_warn(self) -> None:
@@ -1100,7 +1142,7 @@ class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
 
         self.assertNotIn("Ignoring --gitea-org", stderr_buf.getvalue())
 
-    def test_bare_gitea_mirror_flag_auto_detects_origin_and_creates_pull_mirror(
+    def test_bare_gitea_mirror_flag_provisions_pull_mirror_from_local_origin(
         self,
     ) -> None:
         orig_cwd = os.getcwd()
