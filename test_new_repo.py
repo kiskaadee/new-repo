@@ -4,17 +4,18 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from new_repo import (
-    Credentials,
     GiteaClient,
     GitHubClient,
     SecretProvider,
@@ -33,10 +34,8 @@ class TestArgParsing(unittest.TestCase):
     """Test CLI argument parsing and default values."""
 
     def test_default_arguments(self) -> None:
-        import sys
-
-        sys.argv = ["new-repo", "sample-project"]
-        args = parse_args()
+        with patch("sys.argv", ["new-repo", "sample-project"]):
+            args = parse_args()
         self.assertEqual(args.name, "sample-project")
         self.assertIsNone(args.org)
         self.assertIsNone(args.gitea_org)
@@ -50,71 +49,84 @@ class TestArgParsing(unittest.TestCase):
         self.assertIsNone(args.gitea_mirror)
 
     def test_empty_argument(self) -> None:
-        import sys
-
-        sys.argv = ["new-repo", "sample-project", "--empty", "--no-clone"]
-        args = parse_args()
+        with patch("sys.argv", ["new-repo", "sample-project", "--empty", "--no-clone"]):
+            args = parse_args()
         self.assertTrue(args.empty)
         self.assertFalse(args.mirror)
         self.assertTrue(args.no_clone)
 
-    def test_mirror_flag_short_and_long(self) -> None:
-        import sys
-
-        sys.argv = ["new-repo", "sample-project", "-m"]
-        args = parse_args()
+    def test_parse_args_accepts_short_mirror_flag(self) -> None:
+        with patch("sys.argv", ["new-repo", "sample-project", "-m"]):
+            args = parse_args()
         self.assertTrue(args.mirror)
 
-        sys.argv = ["new-repo", "sample-project", "--mirror"]
-        args = parse_args()
+    def test_parse_args_accepts_long_mirror_flag(self) -> None:
+        with patch("sys.argv", ["new-repo", "sample-project", "--mirror"]):
+            args = parse_args()
         self.assertTrue(args.mirror)
+
+    def test_parse_args_rejects_removed_short_no_mirror_flag(self) -> None:
+        with (
+            patch("sys.argv", ["new-repo", "sample-project", "-M"]),
+            patch("sys.stderr", new_callable=io.StringIO),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            parse_args()
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_parse_args_rejects_removed_long_no_mirror_flag(self) -> None:
+        with (
+            patch("sys.argv", ["new-repo", "sample-project", "--no-mirror"]),
+            patch("sys.stderr", new_callable=io.StringIO),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            parse_args()
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_as_persona_argument(self) -> None:
-        import sys
-
-        sys.argv = ["new-repo", "sample-project", "--as", "anneux"]
-        args = parse_args()
+        with patch("sys.argv", ["new-repo", "sample-project", "--as", "anneux"]):
+            args = parse_args()
         self.assertEqual(args.as_persona, "anneux")
 
     def test_gitea_mirror_arguments(self) -> None:
-        import sys
-
-        sys.argv = ["new-repo", "--gitea-mirror"]
-        args = parse_args()
+        with patch("sys.argv", ["new-repo", "--gitea-mirror"]):
+            args = parse_args()
         self.assertEqual(args.gitea_mirror, "")
 
-        sys.argv = ["new-repo", "--gitea-mirror", "https://github.com/octocat/Hello-World"]
-        args = parse_args()
+        with patch(
+            "sys.argv",
+            ["new-repo", "--gitea-mirror", "https://github.com/octocat/Hello-World"],
+        ):
+            args = parse_args()
         self.assertEqual(args.gitea_mirror, "https://github.com/octocat/Hello-World")
 
     def test_omitted_name_defaults_to_none(self) -> None:
-        import sys
-
-        sys.argv = ["new-repo"]
-        args = parse_args()
+        with patch("sys.argv", ["new-repo"]):
+            args = parse_args()
         self.assertIsNone(args.name)
 
     def test_custom_flags(self) -> None:
-        import sys
-
-        sys.argv = [
-            "new-repo",
-            "open-api",
-            "-o",
-            "my-gh-org",
-            "--gitea-org",
-            "homelab",
-            "--private",
-            "-d",
-            "My public API",
-            "-l",
-            "MIT",
-            "-t",
-            "template-fastapi",
-            "-m",
-            "--no-clone",
-        ]
-        args = parse_args()
+        with patch(
+            "sys.argv",
+            [
+                "new-repo",
+                "open-api",
+                "-o",
+                "my-gh-org",
+                "--gitea-org",
+                "homelab",
+                "--private",
+                "-d",
+                "My public API",
+                "-l",
+                "MIT",
+                "-t",
+                "template-fastapi",
+                "-m",
+                "--no-clone",
+            ],
+        ):
+            args = parse_args()
         self.assertEqual(args.name, "open-api")
         self.assertEqual(args.org, "my-gh-org")
         self.assertEqual(args.gitea_org, "homelab")
@@ -459,17 +471,56 @@ class TestSecretResolutionPrecedence(unittest.TestCase):
             SecretProvider.resolve()
 
     def test_resolve_github_only_skips_gitea_token_requirement(self) -> None:
-        os.environ["GITHUB_TOKEN"] = "gh-only-token"
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
-            patch.object(SecretProvider, "_extract_sops_key", return_value=None),
-            patch.object(SecretProvider, "_extract_gt_token") as mock_gt,
-        ):
-            creds = SecretProvider.resolve(require_gitea=False)
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-only-token"
+            try:
+                os.chdir(tmpdir)
+                with patch("subprocess.run") as mock_run:
+                    creds = SecretProvider.resolve(require_gitea=False)
+            finally:
+                os.chdir(orig_cwd)
             self.assertEqual(creds.github_token, "gh-only-token")
             self.assertEqual(creds.gitea_token, "")
-            mock_gt.assert_not_called()
+            mock_run.assert_not_called()
+
+    def test_resolve_require_gitea_exits_when_only_github_token_present(self) -> None:
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-only-token"
+            failed_proc = subprocess.CompletedProcess(
+                args=["gt"], returncode=1, stdout="", stderr=""
+            )
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch("subprocess.run", return_value=failed_proc),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    SecretProvider.resolve(require_gitea=True)
+            finally:
+                os.chdir(orig_cwd)
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_resolve_github_only_exits_when_github_token_missing(self) -> None:
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch("subprocess.run") as mock_run,
+                    patch("sys.stderr", new_callable=io.StringIO),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    SecretProvider.resolve(require_gitea=False)
+            finally:
+                os.chdir(orig_cwd)
+            self.assertEqual(ctx.exception.code, 1)
+            mock_run.assert_not_called()
 
 
 class TestPersonaIsolation(unittest.TestCase):
@@ -578,18 +629,51 @@ class TestPersonaIsolation(unittest.TestCase):
             self.assertEqual(creds.github_user, "anneux")
 
     def test_persona_github_only_skips_gitea_token_requirement(self) -> None:
-        os.environ["GITHUB_TOKEN_ANNEUX"] = "anne-gh-only-token"
-
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch("pathlib.Path.home", return_value=Path(tmpdir)),
-            patch.object(SecretProvider, "_extract_sops_key", return_value=None),
-            patch.object(SecretProvider, "_extract_gt_token") as mock_gt,
-        ):
-            creds = SecretProvider.resolve(as_persona="anneux", require_gitea=False)
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN_ANNEUX"] = "anne-gh-only-token"
+            try:
+                os.chdir(tmpdir)
+                with patch("subprocess.run") as mock_run:
+                    creds = SecretProvider.resolve(
+                        as_persona="anneux", require_gitea=False
+                    )
+            finally:
+                os.chdir(orig_cwd)
             self.assertEqual(creds.github_token, "anne-gh-only-token")
             self.assertEqual(creds.gitea_token, "")
-            mock_gt.assert_not_called()
+            mock_run.assert_not_called()
+
+    def test_persona_github_only_exits_without_root_sops_fallback(self) -> None:
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            cfg_dir = Path(tmpdir) / "Config"
+            cfg_dir.mkdir()
+            (cfg_dir / "secrets.yaml").write_text("dummy")
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if "secrets.yaml" in " ".join(cmd):
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=0, stdout="default-root-gh-token\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout="", stderr=""
+                )
+
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch("subprocess.run", side_effect=fake_run) as mock_run,
+                    patch("sys.stderr", new_callable=io.StringIO),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    SecretProvider.resolve(as_persona="anneux", require_gitea=False)
+            finally:
+                os.chdir(orig_cwd)
+            self.assertEqual(ctx.exception.code, 1)
+            mock_run.assert_not_called()
 
 
 class TestTokenRedaction(unittest.TestCase):
@@ -822,73 +906,340 @@ class TestReconfigureLocalRemotes(unittest.TestCase):
 
 
 class TestOptInGiteaMirrorOrchestration(unittest.TestCase):
-    """Test that main() defaults to GitHub-only and mirrors to Gitea only when requested."""
+    """Test main() orchestration at the external HTTP/OS boundary."""
 
-    def test_default_skips_gitea_completely(self) -> None:
-        import sys
+    def setUp(self) -> None:
+        self.orig_env = os.environ.copy()
+        for k in list(os.environ.keys()):
+            if k.startswith(
+                ("GITEA_", "GITHUB_", "NEW_REPO_", "TEA_", "SECRETS_FILE", "HOMELAB_")
+            ):
+                del os.environ[k]
 
-        creds = Credentials(
-            gitea_url="https://gitea.local",
-            gitea_user="kiskaadee",
-            gitea_token="",
-            github_user="kiskaadee",
-            github_token="gh-token",
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+
+    @staticmethod
+    def _json_response(payload: dict[str, object], status: int = 200) -> MagicMock:
+        resp = MagicMock()
+        resp.status = status
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        resp.__enter__.return_value = resp
+        return resp
+
+    @staticmethod
+    def _decode_json_body(req: urllib.request.Request) -> dict[str, object]:
+        assert isinstance(req.data, bytes), f"Expected bytes body, got {type(req.data)}"
+        return json.loads(req.data.decode("utf-8"))
+
+    def test_default_creation_calls_only_github_and_skips_gitea(self) -> None:
+        orig_cwd = os.getcwd()
+        recorded_requests: list[urllib.request.Request] = []
+
+        def fake_urlopen(req: urllib.request.Request) -> MagicMock:
+            recorded_requests.append(req)
+            if req.full_url == "https://api.github.com/user/repos":
+                return self._json_response(
+                    {
+                        "owner": {"login": "kiskaadee"},
+                        "ssh_url": "git@github.com:kiskaadee/gh-only.git",
+                        "html_url": "https://github.com/kiskaadee/gh-only",
+                    }
+                )
+            raise AssertionError(f"Unexpected HTTP call: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-only-token"
+            os.environ["GITHUB_USER"] = "kiskaadee"
+            os.environ["GITEA_URL"] = "https://gitea.local"
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch("sys.argv", ["new-repo", "gh-only", "--no-clone"]),
+                    patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    main()
+            finally:
+                os.chdir(orig_cwd)
+
+        self.assertEqual(
+            [r.full_url for r in recorded_requests],
+            ["https://api.github.com/user/repos"],
         )
-        gh_resp = {
-            "owner": {"login": "kiskaadee"},
-            "ssh_url": "git@github.com:kiskaadee/gh-only.git",
-            "html_url": "https://github.com/kiskaadee/gh-only",
-        }
-        sys.argv = ["new-repo", "gh-only", "--no-clone"]
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
-            patch.object(SecretProvider, "resolve", return_value=creds) as mock_resolve,
-            patch.object(GitHubClient, "create_repo", return_value=gh_resp) as mock_gh,
-            patch("new_repo.GiteaClient") as mock_gitea_cls,
-        ):
-            main()
-            mock_resolve.assert_called_once_with(as_persona=None, require_gitea=False)
-            mock_gh.assert_called_once()
-            mock_gitea_cls.assert_not_called()
 
-    def test_mirror_flag_provisions_gitea_pull_mirror(self) -> None:
-        import sys
+    def test_mirror_flag_creates_github_repo_and_gitea_pull_mirror(self) -> None:
+        orig_cwd = os.getcwd()
+        recorded_requests: list[urllib.request.Request] = []
 
-        creds = Credentials(
-            gitea_url="https://gitea.local",
-            gitea_user="kiskaadee",
-            gitea_token="gitea-token",
-            github_user="kiskaadee",
-            github_token="gh-token",
+        def fake_urlopen(req: urllib.request.Request) -> MagicMock:
+            recorded_requests.append(req)
+            if req.full_url == "https://api.github.com/user/repos":
+                return self._json_response(
+                    {
+                        "owner": {"login": "kiskaadee"},
+                        "ssh_url": "git@github.com:kiskaadee/mirrored.git",
+                        "html_url": "https://github.com/kiskaadee/mirrored",
+                    }
+                )
+            if req.full_url == "https://gitea.local/api/v1/user":
+                return self._json_response({"username": "kiskaadee"})
+            if req.full_url == "https://gitea.local/api/v1/repos/migrate":
+                return self._json_response(
+                    {
+                        "owner": {"username": "kiskaadee"},
+                        "html_url": "https://gitea.local/kiskaadee/mirrored",
+                    }
+                )
+            raise AssertionError(f"Unexpected HTTP call: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-token"
+            os.environ["GITHUB_USER"] = "kiskaadee"
+            os.environ["GITEA_URL"] = "https://gitea.local"
+            os.environ["GITEA_USER"] = "kiskaadee"
+            os.environ["GITEA_TOKEN"] = "gitea-token"
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch("sys.argv", ["new-repo", "mirrored", "--mirror", "--no-clone"]),
+                    patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    main()
+            finally:
+                os.chdir(orig_cwd)
+
+        migrate_reqs = [
+            r
+            for r in recorded_requests
+            if r.full_url == "https://gitea.local/api/v1/repos/migrate"
+        ]
+        self.assertEqual(len(migrate_reqs), 1)
+        body = self._decode_json_body(migrate_reqs[0])
+        self.assertTrue(body["mirror"])
+        self.assertEqual(body["service"], "github")
+        self.assertEqual(body["clone_addr"], "https://github.com/kiskaadee/mirrored.git")
+        self.assertEqual(body["repo_name"], "mirrored")
+
+    def test_gitea_org_without_mirror_warns_and_skips_gitea(self) -> None:
+        orig_cwd = os.getcwd()
+        recorded_urls: list[str] = []
+
+        def fake_urlopen(req: urllib.request.Request) -> MagicMock:
+            recorded_urls.append(req.full_url)
+            if req.full_url == "https://api.github.com/user/repos":
+                return self._json_response(
+                    {
+                        "owner": {"login": "kiskaadee"},
+                        "ssh_url": "git@github.com:kiskaadee/gh-only.git",
+                        "html_url": "https://github.com/kiskaadee/gh-only",
+                    }
+                )
+            raise AssertionError(f"Unexpected HTTP call: {req.full_url}")
+
+        stderr_buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-only-token"
+            os.environ["GITHUB_USER"] = "kiskaadee"
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch(
+                        "sys.argv",
+                        ["new-repo", "gh-only", "--gitea-org", "homelab", "--no-clone"],
+                    ),
+                    patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                    patch("sys.stderr", stderr_buf),
+                ):
+                    main()
+            finally:
+                os.chdir(orig_cwd)
+
+        self.assertIn("Ignoring --gitea-org", stderr_buf.getvalue())
+        self.assertEqual(recorded_urls, ["https://api.github.com/user/repos"])
+
+    def test_whitespace_gitea_org_without_mirror_does_not_warn(self) -> None:
+        orig_cwd = os.getcwd()
+
+        def fake_urlopen(req: urllib.request.Request) -> MagicMock:
+            if req.full_url == "https://api.github.com/user/repos":
+                return self._json_response(
+                    {
+                        "owner": {"login": "kiskaadee"},
+                        "ssh_url": "git@github.com:kiskaadee/gh-only.git",
+                        "html_url": "https://github.com/kiskaadee/gh-only",
+                    }
+                )
+            raise AssertionError(f"Unexpected HTTP call: {req.full_url}")
+
+        stderr_buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-only-token"
+            os.environ["GITHUB_USER"] = "kiskaadee"
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch(
+                        "sys.argv",
+                        ["new-repo", "gh-only", "--gitea-org", "   ", "--no-clone"],
+                    ),
+                    patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                    patch("sys.stderr", stderr_buf),
+                ):
+                    main()
+            finally:
+                os.chdir(orig_cwd)
+
+        self.assertNotIn("Ignoring --gitea-org", stderr_buf.getvalue())
+
+    def test_bare_gitea_mirror_flag_auto_detects_origin_and_creates_pull_mirror(
+        self,
+    ) -> None:
+        orig_cwd = os.getcwd()
+        recorded_requests: list[urllib.request.Request] = []
+
+        def fake_urlopen(req: urllib.request.Request) -> MagicMock:
+            recorded_requests.append(req)
+            if req.full_url == "https://gitea.local/api/v1/user":
+                return self._json_response({"username": "kiskaadee"})
+            if req.full_url == "https://gitea.local/api/v1/repos/kiskaadee/Hello-World":
+                raise urllib.error.HTTPError(
+                    url=req.full_url,
+                    code=404,
+                    msg="Not Found",
+                    hdrs=Message(),
+                    fp=None,
+                )
+            if req.full_url == "https://gitea.local/api/v1/repos/migrate":
+                return self._json_response(
+                    {
+                        "owner": {"username": "kiskaadee"},
+                        "html_url": "https://gitea.local/kiskaadee/Hello-World",
+                    }
+                )
+            raise AssertionError(f"Unexpected HTTP call: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_path = Path(tmpdir) / "Hello-World"
+            repo_path.mkdir()
+            subprocess.run(
+                ["git", "init", "-b", "main"],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "remote",
+                    "add",
+                    "origin",
+                    "git@github.com:octocat/Hello-World.git",
+                ],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+            )
+
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-token"
+            os.environ["GITHUB_USER"] = "kiskaadee"
+            os.environ["GITEA_URL"] = "https://gitea.local"
+            os.environ["GITEA_USER"] = "kiskaadee"
+            os.environ["GITEA_TOKEN"] = "gitea-token"
+            try:
+                os.chdir(repo_path)
+                with (
+                    patch("sys.argv", ["new-repo", "--gitea-mirror"]),
+                    patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    main()
+            finally:
+                os.chdir(orig_cwd)
+
+        migrate_reqs = [
+            r
+            for r in recorded_requests
+            if r.full_url == "https://gitea.local/api/v1/repos/migrate"
+        ]
+        self.assertEqual(len(migrate_reqs), 1)
+        body = self._decode_json_body(migrate_reqs[0])
+        self.assertTrue(body["mirror"])
+        self.assertEqual(
+            body["clone_addr"], "https://github.com/octocat/Hello-World.git"
         )
-        gh_resp = {
-            "owner": {"login": "kiskaadee"},
-            "ssh_url": "git@github.com:kiskaadee/mirrored.git",
-            "html_url": "https://github.com/kiskaadee/mirrored",
-        }
-        gitea_resp = {
-            "owner": {"username": "kiskaadee"},
-            "html_url": "https://gitea.local/kiskaadee/mirrored",
-        }
-        sys.argv = ["new-repo", "mirrored", "--mirror", "--no-clone"]
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch("pathlib.Path.cwd", return_value=Path(tmpdir)),
-            patch.object(SecretProvider, "resolve", return_value=creds) as mock_resolve,
-            patch.object(GitHubClient, "create_repo", return_value=gh_resp) as mock_gh,
-            patch.object(
-                GiteaClient, "get_authenticated_user", return_value="kiskaadee"
-            ),
-            patch.object(
-                GiteaClient, "migrate_repo", return_value=gitea_resp
-            ) as mock_migrate,
-        ):
-            main()
-            mock_resolve.assert_called_once_with(as_persona=None, require_gitea=True)
-            mock_gh.assert_called_once()
-            mock_migrate.assert_called_once()
-            self.assertTrue(mock_migrate.call_args.kwargs["mirror"])
+        self.assertEqual(body["repo_name"], "Hello-World")
+
+    def test_explicit_gitea_mirror_url_creates_pull_mirror(self) -> None:
+        orig_cwd = os.getcwd()
+        recorded_requests: list[urllib.request.Request] = []
+
+        def fake_urlopen(req: urllib.request.Request) -> MagicMock:
+            recorded_requests.append(req)
+            if req.full_url == "https://gitea.local/api/v1/user":
+                return self._json_response({"username": "kiskaadee"})
+            if req.full_url == "https://gitea.local/api/v1/repos/kiskaadee/Hello-World":
+                raise urllib.error.HTTPError(
+                    url=req.full_url,
+                    code=404,
+                    msg="Not Found",
+                    hdrs=Message(),
+                    fp=None,
+                )
+            if req.full_url == "https://gitea.local/api/v1/repos/migrate":
+                return self._json_response(
+                    {
+                        "owner": {"username": "kiskaadee"},
+                        "html_url": "https://gitea.local/kiskaadee/Hello-World",
+                    }
+                )
+            raise AssertionError(f"Unexpected HTTP call: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ["HOME"] = tmpdir
+            os.environ["GITHUB_TOKEN"] = "gh-token"
+            os.environ["GITHUB_USER"] = "kiskaadee"
+            os.environ["GITEA_URL"] = "https://gitea.local"
+            os.environ["GITEA_USER"] = "kiskaadee"
+            os.environ["GITEA_TOKEN"] = "gitea-token"
+            try:
+                os.chdir(tmpdir)
+                with (
+                    patch(
+                        "sys.argv",
+                        [
+                            "new-repo",
+                            "--gitea-mirror",
+                            "https://github.com/octocat/Hello-World",
+                        ],
+                    ),
+                    patch("urllib.request.urlopen", side_effect=fake_urlopen),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    main()
+            finally:
+                os.chdir(orig_cwd)
+
+        migrate_reqs = [
+            r
+            for r in recorded_requests
+            if r.full_url == "https://gitea.local/api/v1/repos/migrate"
+        ]
+        self.assertEqual(len(migrate_reqs), 1)
+        body = self._decode_json_body(migrate_reqs[0])
+        self.assertTrue(body["mirror"])
+        self.assertEqual(
+            body["clone_addr"], "https://github.com/octocat/Hello-World.git"
+        )
 
 
 if __name__ == "__main__":
